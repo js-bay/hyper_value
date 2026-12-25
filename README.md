@@ -35,23 +35,32 @@ Boxed word (0xFFF8..0xFFFF):
 
 ## Benchmarks
 
-Numbers are in `ns/op` (lower is better), measured with `-OReleaseFast` against C headers imported via `zig translate-c -DNDEBUG -OReleaseFast` inside the same harness.
+Numbers are in `ns/op` (lower is better), built with Zig `0.17.0` (`-OReleaseFast`). C libraries were imported via `zig translate-c -DNDEBUG -OReleaseFast` and run inside the same harness.
+
+Test machines:
+- **ARM64**: Apple M6 (12 cores), 16 GiB RAM, macOS 27.2.1 (Darwin 27.2.0 `arm64`)
+- **x86_64**: Intel Core i7-11700 @ 2.50GHz (8C/16T, max 4.90 GHz), 32 GiB RAM, Arch Linux (Linux 6.18.13-arch1-1 `x86_64`)
 
 | Workload | Machine | `hv(.nan_box64)` | `hv(.tagged_union)` | `QuickJS-NG` (8B / 16B) | `nanbox` (8B) | `Wren` (8B) |
 | --- | --- | ---: | ---: | ---: | ---: | ---: |
 | Mixed array scan (`f64`, `i32`, `bool`, `nil`) | ARM64 | **0.650** | 0.706 | 0.781 / 0.791 | 0.814 | — |
 | Mixed array scan (`f64`, `i32`, `bool`, `nil`) | x86_64 | **0.906** | 1.308 | 1.054 / 1.189 | 1.093 | — |
-| Random 4K-slot dispatch (`f64`, `i32`, `bool`, `nil`) | ARM64 | **1.439** | 1.505 | 2.663 / 2.561 | 1.500 | — |
-| Random 4K-slot dispatch (`f64`, `i32`, `bool`, `nil`) | x86_64 | **5.878** | 6.413 | 6.544 / 6.384 | 5.998 | — |
+| Random 4K dispatch (`f64`, `i32`, `bool`, `nil`) | ARM64 | **1.439** | 1.505 | 2.663 / 2.561 | 1.500 | — |
+| Random 4K dispatch (`f64`, `i32`, `bool`, `nil`) | x86_64 | **5.878** | 6.413 | 6.544 / 6.384 | 5.998 | — |
+| Float + bool + nil array | ARM64 | 0.812 | 0.853 | 0.801 / 0.824 | 0.838 | **0.764** |
 | Float + bool + nil array | x86_64 | 0.864 | 1.114 | 1.066 / 1.061 | 0.884 | **0.857** |
-| Random 4K-slot dispatch (50% objects) | x86_64 | **4.960** (`u48`) | 6.844 (`*Obj`) | — / 6.620 (`*Obj`) | 6.709 (`*Obj`) | 6.336 (`*Obj`) |
+| Object array (50% deref) | ARM64 | 0.684 (`u48`) | 0.663 (`*Obj`) | — / **0.602** (`*Obj`) | 0.993 (`*Obj`) | — |
+| Object array (50% deref) | x86_64 | 1.513 (`u48`) | 1.385 (`*Obj`) | — / 1.552 (`*Obj`) | **1.371** (`*Obj`) | — |
+| Object 4K dispatch (50% deref) | ARM64 | 3.680 (`u48`) | 3.859 (`*Obj`) | — / 3.800 (`*Obj`) | 3.808 (`*Obj`) | **3.558** (`*Obj`) |
+| Object 4K dispatch (50% deref) | x86_64 | **4.960** (`u48`) | 6.844 (`*Obj`) | — / 6.620 (`*Obj`) | 6.709 (`*Obj`) | 6.336 (`*Obj`) |
 | Wide `Vec2` (alloc + 4 passes + free) | ARM64 | — | **1.083** (24B) | — / 1.797 | 1.951 | — |
+| Wide `Vec2` (4 passes only) | x86_64 | — | 0.948 (24B) | — / **0.895** | 0.921 | — |
 
-- When a schema fits `.nan_box64`, it uses **half the memory** of 16-byte tagged values (`8B` vs `16B`; `9.3 MiB` vs `17.3 MiB` in the object array test) and stays at or near the front on both ARM64 (Apple Silicon) and x86_64 (Intel i7-11700).
-- In the float-only array test, Wren is slightly faster mainly because it skips NaN canonicalization.
+- **Memory**: `.nan_box64` is fixed at **8 bytes** (half of 16-byte tagged values; `9.3 MiB` vs `17.3 MiB` in the object array test).
+- **Trade-offs**: In the float-only array test, Wren is slightly faster because it skips NaN canonicalization. In pre-allocated wide-struct passes on x86_64 (D2), a 24B inline layout moves more bytes than an 8B/16B value pointing into a contiguous slab, though inline avoids heap allocation overhead (D1).
 - **Compiled size** (`src/check_core.zig`, `-fstrip`): `wasm32-freestanding` **3.7 KB** (`.wasm`), `aarch64-macos` **4.6 KB** (`ReleaseFast`) / **6.0 KB** (`ReleaseSmall`, `__DATA = 0 B`, only `_memcpy`), `x86_64-linux-musl` **5.4 KB**.
 
-Full tables, methodology, fairness notes, and the `zig build bench` breakdown live in [`docs/benchmarks.md`](docs/benchmarks.md).
+Full results (including Suite A1, B2, C/D pairs, internal `zig build bench`, and fairness notes) are in [`docs/benchmarks.md`](docs/benchmarks.md).
 
 ## Install
 

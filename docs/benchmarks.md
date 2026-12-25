@@ -4,9 +4,9 @@ These numbers measure `hyper_value` in `-OReleaseFast` on two real machines and 
 
 ## Test machines
 
-- **ARM64**: Apple Silicon (macOS, `aarch64-macos`)
-- **x86_64**: Intel Core i7-11700 @ 2.50GHz (Arch Linux, `x86_64-linux-musl`)
-- **Toolchain**: Zig `0.17.0` (`-OReleaseFast`)
+- **ARM64**: Apple M6 (12 cores), 16 GiB RAM, macOS 27.2.1 (Build 26B131, Darwin 27.2.0 `arm64`)
+- **x86_64**: 11th Gen Intel Core i7-11700 @ 2.50GHz (8 cores / 16 threads, max 4.90 GHz), 32 GiB RAM (31 GiB usable), Arch Linux (Linux 6.18.13-arch1-1 `x86_64`)
+- **Toolchain**: Zig `0.17.0` (`-OReleaseFast`, C headers imported with `zig translate-c -DNDEBUG -OReleaseFast`)
 
 ## What each workload measures
 

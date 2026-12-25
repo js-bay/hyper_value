@@ -67,7 +67,7 @@ Full results (including Suite A1, B2, C/D pairs, internal `zig build bench`, and
 Fetch the package into `build.zig.zon`:
 
 ```sh
-zig fetch --save git+https://github.com/js-bay/hyper_value.git#v0.2.0
+zig fetch --save git+https://github.com/js-bay/hyper_value.git#v0.3.0
 ```
 
 Wire the module in `build.zig`:
@@ -250,8 +250,9 @@ pub fn main() void {
 
     std.debug.assert(empty.isEmpty() and !empty.isPresent());
     // zero.raw == prefix(.int32), while +0.0 is redirected to .int32(0)
-    std.debug.assert(!zero.isF64() and zero.isValid() and zero.asI32() == 0);
-    std.debug.assert(neg.is(.int32) and neg.asI32() == -99);
+    std.debug.assert(!zero.isF64() and zero.classify() == .tagged);
+    std.debug.assert(zero.asPayload(.int32, i32).? == 0);
+    std.debug.assert(neg.asPayload(.int32, i32).? == -99);
 }
 ```
 
@@ -327,7 +328,7 @@ Methods and types shared by both `.nan_box64` and `.tagged_union`:
 | `HashContext` | `struct` | `std.HashMap` context using `eql()` and `hash()` (needed for NaN and `-0.0` keys) |
 | `init` | `fn (spec: Spec) Self` | Wrap a `Spec` value, normalizing direct float NaNs |
 | `is` | `fn (self: Self, comptime t: Tag) bool` | True when `self` holds variant `t` |
-| `tag` | `fn (self: Self) Tag` | Active tag (`.nan_box64` panics in `Debug`/`ReleaseSafe` and traps in `ReleaseFast`/`ReleaseSmall` on invalid bits; `.tagged_union` asserts in `Debug`/`ReleaseSafe`) |
+| `tag` | `fn (self: Self) Tag` | Active tag (`.nan_box64` and flat `.tagged_union` panic in `Debug`/`ReleaseSafe` and trap in `ReleaseFast`/`ReleaseSmall` on invalid storage) |
 | `as` | `fn (self: Self, comptime t: Tag) ?Payload` | Payload for variant `t`, or `null` if the tag differs or validation fails |
 | `validate` | `fn (self: Self) bool` | Checks validity (`.nan_box64`: full raw bits; flat `.tagged_union`: tag, padding/enum/pointer, NaNs; aggregate `.tagged_union`: direct float NaNs on an already-typed `Spec`, not raw bytes) |
 | `tryView` | `fn (self: Self) ?Spec` | Returns `Spec`, or `null` if `validate()` fails (use `fromBits()` for raw bytes) |
@@ -349,25 +350,24 @@ Methods, constants, and types on `Word(TagType, options)`:
 | --- | --- | --- |
 | `Tag` | `type` | Caller-supplied 3-bit exhaustive `TagType` enum |
 | `has_empty_sentinel` | `bool` | `true` when `WordOptions.positive_zero != null` |
-| `positive_zero_bits` | `u64` | Encoded 64-bit word used for `+0.0` (or `0` when disabled) |
-| `Kind` | `union(enum)` | Classification union: `.empty`, `.f64: f64`, `.tagged: Tag`, `.invalid` |
+| `positive_zero_bits` | `?u64` | Encoded 64-bit word used for `+0.0`, or `null` when `positive_zero` is disabled |
+| `Kind` | `union(enum)` | Classification union: `.f64: f64`, `.tagged: Tag`, `.invalid` (plus `.empty` when `positive_zero != null`) |
 | `prefix` | `fn (comptime t: Tag) u64` | Upper 16-bit prefix (`0xFFF8..0xFFFF` shifted into `[63:48]`) for tag `t` |
 | `fromU48` | `fn (comptime t: Tag, value: u48) Self` | Box a 48-bit unsigned payload under tag `t` |
 | `fromU32` | `fn (comptime t: Tag, value: u32) Self` | Box a 32-bit unsigned payload with upper 16 payload bits zeroed |
 | `fromI32` | `fn (comptime t: Tag, value: i32) Self` | Box a signed `i32` payload (zero-extended into 48 bits) |
-| `fromF64` | `fn (f: f64) Self` | Encode an `f64`, canonicalizing NaNs (strict `f != f`; raises `FE_INVALID` on `sNaN`) and optionally redirecting `+0.0` |
+| `fromPayload` | `fn (comptime t: Tag, comptime T: type, value: T) Self` | Box a typed payload (`void`, `bool`, `<=48b` int/enum/packed struct) under tag `t` |
+| `fromF64` | `fn (f: f64) Self` | Encode an `f64`, canonicalizing NaNs via integer bit inspection (never touches `FE_INVALID`) and optionally redirecting `+0.0` |
 | `isF64` | `fn (self: Self) bool` | `true` when `self` holds an unboxed `f64` |
 | `asF64` | `fn (self: Self) f64` | Decode as `f64`, canonicalizing any non-canonical NaN bits |
-| `is` | `fn (self: Self, comptime t: Tag) bool` | `true` when bits `63..48` match `prefix(t)` |
+| `is` | `fn (self: Self, comptime t: Tag) bool` | `true` when bits `63..48` match `prefix(t)` (does not validate payload bits) |
 | `tag` | `fn (self: Self) ?Tag` | Decode active tag, or `null` for `f64`, empty, or unassigned prefix |
-| `classify` | `fn (self: Self) Kind` | Losslessly classify bits into `.empty`, `.f64`, `.tagged`, or `.invalid` |
+| `classify` | `fn (self: Self) Kind` | Losslessly classify bits into `.f64`, `.tagged`, `.invalid` (and `.empty` when configured) |
 | `asU48` | `fn (self: Self) u48` | Extract raw low 48 payload bits without checking the tag |
-| `asU32` | `fn (self: Self) u32` | Extract low 32 payload bits without checking the tag |
-| `asI32` | `fn (self: Self) i32` | Decode low 32 payload bits as `i32` without checking the tag |
-| `isValid` | `fn (self: Self) bool` | `true` when non-empty (if configured) and either an `f64` or declared tag |
+| `asPayload` | `fn (self: Self, comptime t: Tag, comptime T: type) ?T` | Return decoded `T` when tag is `t` and all payload bits are valid for `T`; otherwise `null` |
 | `empty` | `fn () Self` | Return the `raw == 0` empty sentinel (requires `positive_zero != null`) |
 | `isEmpty` | `fn (self: Self) bool` | Check `raw == 0` (requires `positive_zero != null`) |
-| `isPresent` | `fn (self: Self) bool` | Check `raw != 0` without verifying tag assignment (requires `positive_zero != null`) |
+| `isPresent` | `fn (self: Self) bool` | Check `raw != 0` without checking tag or payload bits (requires `positive_zero != null`) |
 
 ## Development
 

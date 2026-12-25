@@ -20,8 +20,9 @@ pub fn main() void {
 
     std.debug.assert(empty.isEmpty() and !empty.isPresent());
     // zero.raw == prefix(.int32), while +0.0 is redirected to .int32(0)
-    std.debug.assert(!zero.isF64() and zero.isValid() and zero.asI32() == 0);
-    std.debug.assert(neg.is(.int32) and neg.asI32() == -99);
+    std.debug.assert(!zero.isF64() and zero.classify() == .tagged);
+    std.debug.assert(zero.asPayload(.int32, i32).? == 0);
+    std.debug.assert(neg.asPayload(.int32, i32).? == -99);
 }
 // doc:end
 

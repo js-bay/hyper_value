@@ -74,7 +74,7 @@ fn fuzzWordBits(_: void, smith: *std.testing.Smith) !void {
     const fw_dbl = fw.isF64();
     const fw_tag = fw.tag();
     try std.testing.expect(fw_dbl != (fw_tag != null));
-    try std.testing.expect(fw.isValid());
+    try std.testing.expect(fw.classify() != .invalid);
     if (fw_dbl) {
         const d = fw.asF64();
         if (std.math.isNan(d)) {
@@ -102,10 +102,10 @@ fn fuzzWordBits(_: void, smith: *std.testing.Smith) !void {
             inline else => |ct| try std.testing.expect(sw.is(ct)),
         }
         try std.testing.expect(!sw.isF64());
-        try std.testing.expect(sw.isValid());
+        try std.testing.expect(sw.classify() == .tagged);
     } else if (raw >= nb.TAG_BASE) {
         try std.testing.expect(!sw.isF64());
-        try std.testing.expect(!sw.isValid());
+        try std.testing.expect(sw.classify() == .invalid);
     }
 
     // 3. Sentinel Word: raw 0 is empty and invalid; never f64 or tagged.
@@ -114,7 +114,7 @@ fn fuzzWordBits(_: void, smith: *std.testing.Smith) !void {
     try std.testing.expectEqual(raw != 0, cw.isPresent());
     if (raw == 0) {
         try std.testing.expect(!cw.isF64());
-        try std.testing.expect(!cw.isValid());
+        try std.testing.expect(cw.classify() == .empty);
         try std.testing.expect(cw.tag() == null);
     }
 }
@@ -134,9 +134,9 @@ fn fuzzDoubleCanonicalization(_: void, smith: *std.testing.Smith) !void {
 
     const cw = SentWord.fromF64(f);
     try std.testing.expect(cw.isPresent());
-    try std.testing.expect(cw.isValid());
+    try std.testing.expect(cw.classify() != .empty and cw.classify() != .invalid);
     if (bits == 0) {
-        try std.testing.expectEqual(SentWord.positive_zero_bits, cw.raw);
+        try std.testing.expectEqual(SentWord.positive_zero_bits.?, cw.raw);
         try std.testing.expect(!cw.isF64());
         try std.testing.expect(cw.is(.int32));
     } else {
@@ -246,7 +246,7 @@ fn fuzzSchemaUntrustedBits(_: void, smith: *std.testing.Smith) !void {
 
     const raw = smith.value(u64);
     const maybe = BoxedVal.fromBits(raw);
-    const unchecked = BoxedVal{ ._bits = raw };
+    const unchecked = BoxedVal{ .bits = raw };
 
     if (maybe) |v| {
         try std.testing.expect(v.validate());

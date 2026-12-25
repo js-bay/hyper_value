@@ -68,8 +68,10 @@ export fn hyper_value_core_check(raw_a: u64, raw_b: u64, ptr_arg: ?*const u32) u
     if (wa.tag() != null) acc ^= wa.asU48();
 
     const ws = SentinelWord.fromF64(0.0);
-    if (ws.isPresent() and ws.isValid() and !SentinelWord.empty().isPresent()) {
-        acc +%= @as(u64, @as(u32, @bitCast(ws.asI32()))) +% 1;
+    if (ws.isPresent() and !SentinelWord.empty().isPresent()) {
+        if (ws.asPayload(.int32, i32)) |v| {
+            acc +%= @as(u64, @as(u32, @bitCast(v))) +% 1;
+        }
     }
 
     if (BoxedVal.fromBits(raw_a)) |va| {

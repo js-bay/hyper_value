@@ -98,6 +98,8 @@ test "nan_box64 capability check rejects invalid Spec variants with exact reason
 
     const NineVariants = union(enum) { v0, v1, v2, v3, v4, v5, v6, v7, v8 };
     try std.testing.expectEqual(nb.RejectReason{ .too_many_non_float_variants = 9 }, nb.rejectReason(NineVariants).?);
+    const TwelveVariants = union(enum) { v0, v1, v2, v3, v4, v5, v6, v7, v8, v9, v10, v11 };
+    try std.testing.expectEqual(nb.RejectReason{ .too_many_non_float_variants = 12 }, nb.rejectReason(TwelveVariants).?);
 
     try std.testing.expectEqual(
         nb.RejectReason{ .unsupported_payload = .{ .field_name = "ch", .kind = .platform_width_type } },
@@ -217,7 +219,7 @@ test "nan_box64 supports zero-float Schemas and rejects all unboxed bit patterns
     try std.testing.expect(V.fromBits(nb.CANONICAL_NAN) == null);
     try std.testing.expect(V.fromBits(nb.TAG_BASE - 1) == null);
 
-    const bogus = V{ ._bits = 0 };
+    const bogus = V{ .bits = 0 };
     try std.testing.expect(!bogus.validate());
     try std.testing.expect(bogus.tryView() == null);
     try std.testing.expect(bogus.as(.empty) == null);
@@ -258,7 +260,7 @@ test "tagged_union supports wide payloads, pointers, aggregates, >8 variants, an
     try std.testing.expect(n128.eql(V.init(.{ .float128 = std.math.nan(f128) })));
 
     // Corrupt direct float NaN bypassed via raw field still detected by validate/tryView/as.
-    const corrupt = V{ ._union = .{ .float = @bitCast(@as(u64, 0x7FF0_0000_0000_0009)) } };
+    const corrupt = V{ .value = .{ .float = @bitCast(@as(u64, 0x7FF0_0000_0000_0009)) } };
     try std.testing.expect(!corrupt.validate());
     try std.testing.expect(corrupt.tryView() == null);
     try std.testing.expect(corrupt.as(.float) == null);
@@ -335,7 +337,7 @@ test "differential contract: nan_box64 and tagged_union agree on all observable 
         .{ .skind = .pos },
     };
 
-    for (cases, 0..) |c1, i| {
+    for (cases) |c1| {
         const b1 = Boxed.init(c1);
         const n1 = Native.init(c1);
         try std.testing.expect(b1.validate());
@@ -343,9 +345,7 @@ test "differential contract: nan_box64 and tagged_union agree on all observable 
         try std.testing.expectEqual(b1.tag(), n1.tag());
         try std.testing.expect(b1.tryView() != null and n1.tryView() != null);
 
-        for (cases, 0..) |c2, j| {
-            _ = i;
-            _ = j;
+        for (cases) |c2| {
             const b2 = Boxed.init(c2);
             const n2 = Native.init(c2);
             try std.testing.expectEqual(b1.eql(b2), n1.eql(n2));
@@ -413,7 +413,7 @@ test "NaN canonicalization holds at runtime when called from @setFloatMode(.opti
     }
     var pos_zero: u64 = 0;
     try std.testing.expectEqual(@as(u64, 0), optimizedWordFromF64(DefaultW, &pos_zero).raw);
-    try std.testing.expectEqual(SentinelW.positive_zero_bits, optimizedWordFromF64(SentinelW, &pos_zero).raw);
+    try std.testing.expectEqual(SentinelW.positive_zero_bits.?, optimizedWordFromF64(SentinelW, &pos_zero).raw);
 
     // f32, f16 (flat), and f128 (non-flat native union) NaN canonicalization.
     var s32: u32 = 0x7FC0_0001;
@@ -443,7 +443,7 @@ test "large unsigned SpecTag backing enums compile and roundtrip cleanly across 
     }
 }
 
-test "hash avoids FlatMixin zero-product tag collapse and NanBox64 high-stride bias" {
+test "hash avoids flat tagged_union zero-product tag collapse and NanBox64 high-stride bias" {
     const FlatSpec = union(enum) { a: u64, b: u64, c: u64, d: u64, e: u64, f: u64, g: u64, h: u64 };
     const FlatVal = hyper_value.Value(FlatSpec, .{ .encoding = .tagged_union });
     const magic: u64 = 0xa076_1d64_78bd_642f;
@@ -496,33 +496,33 @@ test "validateFlatPayload rejects dirty narrow float upper bits and invalid poin
     try std.testing.expect(ok_fn.validate());
     try std.testing.expect(ok_fn.as(.fnp).? == &sampleFlatFn);
 
-    if (@hasField(V16, "_flat")) {
+    if (@hasField(V16, "flat")) {
         // Dirty high bits on f16 / f32 payloads must fail validation on flat storage.
         var dirty_f16 = V16.init(.{ .f16v = 1.0 });
-        dirty_f16._flat._payload |= (@as(u64, 1) << 20);
+        dirty_f16.flat.payload |= (@as(u64, 1) << 20);
         try std.testing.expect(!dirty_f16.validate());
         try std.testing.expect(dirty_f16.tryView() == null);
 
         var dirty_f32 = V32.init(.{ .f32v = 1.0 });
-        dirty_f32._flat._payload |= (@as(u64, 1) << 40);
+        dirty_f32.flat.payload |= (@as(u64, 1) << 40);
         try std.testing.expect(!dirty_f32.validate());
         try std.testing.expect(dirty_f32.tryView() == null);
 
         // Null or unaligned non-allowzero pointers must fail validation on flat storage.
         var null_ptr = ok_ptr;
-        null_ptr._flat._payload = 0;
+        null_ptr.flat.payload = 0;
         try std.testing.expect(!null_ptr.validate());
         try std.testing.expect(null_ptr.tryView() == null);
 
         var unaligned_ptr = ok_ptr;
-        unaligned_ptr._flat._payload = @intFromPtr(&target) + 1;
+        unaligned_ptr.flat.payload = @intFromPtr(&target) + 1;
         try std.testing.expect(!unaligned_ptr.validate());
         try std.testing.expect(unaligned_ptr.tryView() == null);
 
         // High bits above usize width on 32-bit targets must fail validation.
         if (@bitSizeOf(usize) < 64) {
             var high_ptr = ok_ptr;
-            high_ptr._flat._payload |= (@as(u64, 1) << 32);
+            high_ptr.flat.payload |= (@as(u64, 1) << 32);
             try std.testing.expect(!high_ptr.validate());
             try std.testing.expect(high_ptr.tryView() == null);
         }
@@ -530,14 +530,14 @@ test "validateFlatPayload rejects dirty narrow float upper bits and invalid poin
         // Unaligned function pointers must fail validation when target ABI aligns functions > 1.
         if (@alignOf(fn () void) > 1) {
             var bad_fn = ok_fn;
-            bad_fn._flat._payload |= 1;
+            bad_fn.flat.payload |= 1;
             try std.testing.expect(!bad_fn.validate());
             try std.testing.expect(bad_fn.tryView() == null);
         }
     }
 }
 
-test "edge variant counts (N=0/1/2/8 nan_box64 and 1/2/10 FlatMixin)" {
+test "edge variant counts (N=0/1/2/8 nan_box64 and 1/2/10 flat tagged_union)" {
     const F0 = hyper_value.Value(union(enum) { float: f64 }, .{ .encoding = .nan_box64 });
     const f0 = F0.init(.{ .float = -0.0 });
     try std.testing.expectEqual(std.meta.Tag(F0.View).float, f0.tag());

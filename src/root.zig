@@ -57,6 +57,21 @@ pub const nan_box64 = struct {
                 .unsupported_type => "payload type requires .tagged_union (nan_box64 supports void, bool, fixed-width ints <=48b, exhaustive enums <=48b, and packed structs <=48b)",
             };
         }
+
+        pub fn wordMessage(self: PayloadReject) []const u8 {
+            return switch (self) {
+                .platform_width_type => "uses a platform-dependent integer width (usize/isize/c_*); use fixed-width integers (<=48b)",
+                .integer_too_wide => "integer payload exceeds 48 bits",
+                .non_exhaustive_enum => "non-exhaustive enum payload cannot be validated safely; use an exhaustive enum",
+                .empty_enum => "0-variant enum cannot be represented",
+                .enum_backing_too_wide => "enum backing integer exceeds 48 bits",
+                .non_packed_struct => "non-packed struct payload is not supported; use a packed struct <=48 bits or Word.fromU48()/asU48()",
+                .packed_struct_too_wide => "packed struct payload exceeds 48 bits",
+                .pointer_not_supported => "raw pointer payload cannot fit safely in 48 bits (TBI/PAC/wide pointers); store a handle ID via u48",
+                .comptime_numeric_type => "comptime numeric types cannot be stored at runtime",
+                .unsupported_type => "unsupported payload type (Word supports void, bool, fixed-width ints <=48b, exhaustive enums <=48b, and packed structs <=48b)",
+            };
+        }
     };
 
     /// Structured reason a `Spec` cannot use `.nan_box64`.
@@ -115,10 +130,10 @@ pub const nan_box64 = struct {
                         break :blk .{ .unsupported_payload = .{ .field_name = fname, .kind = kind } };
                     }
                     non_float_count += 1;
-                    if (non_float_count > 8) {
-                        break :blk .{ .too_many_non_float_variants = non_float_count };
-                    }
                 }
+            }
+            if (non_float_count > 8) {
+                break :blk .{ .too_many_non_float_variants = non_float_count };
             }
             break :blk null;
         };
@@ -172,24 +187,31 @@ pub fn Word(comptime TagType: type, comptime options: WordOptions(TagType)) type
         break :blk mask;
     };
 
-    const pz_bits: u64 = if (options.positive_zero) |pz|
+    const pz_bits: ?u64 = if (options.positive_zero) |pz|
         nan_box64.TAG_BASE | (@as(u64, @backingInt(pz.tag)) << 48) | @as(u64, pz.payload)
     else
-        0;
+        null;
 
     return packed struct(u64) {
         const Self = @This();
 
         pub const Tag = TagType;
         pub const has_empty_sentinel: bool = options.positive_zero != null;
-        pub const positive_zero_bits: u64 = pz_bits;
+        pub const positive_zero_bits: ?u64 = pz_bits;
 
-        pub const Kind = union(enum) {
-            empty,
-            f64: f64,
-            tagged: TagType,
-            invalid,
-        };
+        pub const Kind = if (has_empty_sentinel)
+            union(enum) {
+                empty,
+                f64: f64,
+                tagged: TagType,
+                invalid,
+            }
+        else
+            union(enum) {
+                f64: f64,
+                tagged: TagType,
+                invalid,
+            };
 
         raw: u64,
 
@@ -213,15 +235,31 @@ pub fn Word(comptime TagType: type, comptime options: WordOptions(TagType)) type
             return fromU32(t, @bitCast(value));
         }
 
+        /// Box a typed payload under tag `t`, enforcing the same 48-bit type rules as `.nan_box64` (`f64` must use `fromF64()`).
+        pub inline fn fromPayload(comptime t: TagType, comptime T: type, value: T) Self {
+            comptime {
+                @setEvalBranchQuota(16_384);
+                if (T == f64) {
+                    @compileError("hyper_value.Word.fromPayload: use Word.fromF64() for IEEE-754 f64 values");
+                }
+                if (rejectNanBox64PayloadType(T)) |reason| {
+                    @compileError(std.fmt.comptimePrint(
+                        "hyper_value.Word.fromPayload(.{s}, {s}): {s}",
+                        .{ @tagName(t), @typeName(T), reason.wordMessage() },
+                    ));
+                }
+            }
+            return fromU48(t, encodePayload(T, value));
+        }
+
         /// Encode an IEEE-754 `f64`, canonicalizing all NaNs to `CANONICAL_NAN` and applying `WordOptions.positive_zero` if configured.
-        /// Uses a strict float-domain comparison (`f != f`) so provably non-NaN conversions eliminate checks; raises `FE_INVALID` on signaling NaNs (traps when FP exceptions are unmasked).
+        /// Uses pure integer bit inspection so encoding never touches FPU exception flags (e.g. `FE_INVALID` on signaling NaNs).
         pub inline fn fromF64(f: f64) Self {
-            @setFloatMode(.strict);
             const bits: u64 = @bitCast(f);
             if (has_empty_sentinel and bits == 0) {
-                return .{ .raw = positive_zero_bits };
+                return .{ .raw = positive_zero_bits.? };
             }
-            if (f != f) {
+            if (nan_box64.isNanBits(bits)) {
                 return .{ .raw = nan_box64.CANONICAL_NAN };
             }
             return .{ .raw = bits };
@@ -235,15 +273,15 @@ pub fn Word(comptime TagType: type, comptime options: WordOptions(TagType)) type
             return self.raw < nan_box64.TAG_BASE;
         }
 
-        /// Decode `self` as an IEEE-754 `f64`, canonicalizing non-canonical NaNs.
-        /// Note: callers must verify `isF64()` first; boxed words decode as `CANONICAL_NAN`, and `empty()` decodes as `+0.0`.
+        /// Unconditionally reinterpret `self.raw` as an IEEE-754 `f64`, canonicalizing any NaN bit pattern to `CANONICAL_NAN`
+        /// (boxed words decode as `CANONICAL_NAN`, and `empty()` decodes as `+0.0`).
         pub inline fn asF64(self: Self) f64 {
             const bits = self.raw;
             const out_bits = if (nan_box64.isNanBits(bits)) nan_box64.CANONICAL_NAN else bits;
             return @bitCast(out_bits);
         }
 
-        /// Return true when `self` carries tag `t`.
+        /// Return true when bits 63..48 match `prefix(t)`. Does not validate payload bits.
         pub inline fn is(self: Self, comptime t: TagType) bool {
             return (self.raw & nan_box64.TAG_MASK) == prefix(t);
         }
@@ -270,20 +308,24 @@ pub fn Word(comptime TagType: type, comptime options: WordOptions(TagType)) type
             return @truncate(self.raw);
         }
 
-        /// Extract the low 32 payload bits without checking the tag (truncating bits 47..32).
-        pub inline fn asU32(self: Self) u32 {
-            return @truncate(self.raw);
-        }
-
-        /// Decode the low 32 payload bits as a signed 32-bit integer without checking the tag (truncating bits 47..32).
-        pub inline fn asI32(self: Self) i32 {
-            return @bitCast(@as(u32, @truncate(self.raw)));
-        }
-
-        /// Return true if `self` is non-empty (when sentinel is enabled) and holds either a valid `f64` or a declared tag.
-        pub inline fn isValid(self: Self) bool {
-            if (has_empty_sentinel and self.raw == 0) return false;
-            return self.raw < nan_box64.TAG_BASE or self.tag() != null;
+        /// Decode the payload as `T` when `self` carries tag `t` and all payload bits are valid for `T`; otherwise `null`.
+        pub inline fn asPayload(self: Self, comptime t: TagType, comptime T: type) ?T {
+            comptime {
+                @setEvalBranchQuota(16_384);
+                if (T == f64) {
+                    @compileError("hyper_value.Word.asPayload: use Word.isF64() and Word.asF64() for IEEE-754 f64 values");
+                }
+                if (rejectNanBox64PayloadType(T)) |reason| {
+                    @compileError(std.fmt.comptimePrint(
+                        "hyper_value.Word.asPayload(.{s}, {s}): {s}",
+                        .{ @tagName(t), @typeName(T), reason.wordMessage() },
+                    ));
+                }
+            }
+            if (!self.is(t)) return null;
+            const p = self.asU48();
+            if (!validatePayloadBits(T, p)) return null;
+            return decodePayload(T, p);
         }
 
         /// Return the empty sentinel (`raw == 0`). Requires `WordOptions.positive_zero != null`.
@@ -302,7 +344,7 @@ pub fn Word(comptime TagType: type, comptime options: WordOptions(TagType)) type
             return self.raw == 0;
         }
 
-        /// Return true when `self` is non-zero (`raw != 0`). Does not verify that a tagged prefix is declared; use `isValid()` for full validation. Requires `WordOptions.positive_zero != null`.
+        /// Return true when `self` is non-zero (`raw != 0`). Does not verify that a tagged prefix is declared or that payload bits are valid; use `classify()` and `asPayload()`. Requires `WordOptions.positive_zero != null`.
         pub inline fn isPresent(self: Self) bool {
             if (!has_empty_sentinel) {
                 @compileError("hyper_value.Word.isPresent() requires WordOptions.positive_zero != null");
@@ -443,6 +485,27 @@ fn decodePayload(comptime T: type, bits: u48) T {
     };
 }
 
+fn specFieldIndex(comptime Spec: type, comptime t: std.meta.Tag(Spec)) usize {
+    const union_info = @typeInfo(Spec).@"union";
+    @setEvalBranchQuota(union_info.field_names.len * 64 + 4096);
+    inline for (union_info.field_names, 0..) |name, idx| {
+        if (@field(std.meta.Tag(Spec), name) == t) return idx;
+    }
+    unreachable;
+}
+
+fn ValueHashContext(comptime Self: type) type {
+    return struct {
+        pub fn hash(_: @This(), key: Self) u64 {
+            return key.hash();
+        }
+
+        pub fn eql(_: @This(), a: Self, b: Self) bool {
+            return a.eql(b);
+        }
+    };
+}
+
 fn NanBox64Value(comptime Spec: type) type {
     if (comptime nan_box64.rejectReason(Spec)) |reason| {
         @compileError(std.fmt.comptimePrint(
@@ -500,29 +563,13 @@ fn NanBox64Value(comptime Spec: type) type {
         pub const Tag = SpecTag;
         pub const View = Spec;
 
-        pub const HashContext = struct {
-            pub fn hash(_: @This(), key: Self) u64 {
-                return key.hash();
-            }
+        pub const HashContext = ValueHashContext(Self);
 
-            pub fn eql(_: @This(), a: Self, b: Self) bool {
-                return a.eql(b);
-            }
-        };
-
-        /// Internal opaque storage word; use `fromBits()`/`toBits()` rather than accessing `_bits` directly.
-        _bits: u64,
-
-        fn fieldIndex(comptime t: SpecTag) usize {
-            @setEvalBranchQuota(field_count * 64 + 4096);
-            inline for (union_info.field_names, 0..) |name, idx| {
-                if (@field(SpecTag, name) == t) return idx;
-            }
-            unreachable;
-        }
+        /// Internal opaque storage word; use `fromBits()`/`toBits()` rather than accessing `bits` directly.
+        bits: u64,
 
         inline fn core(self: Self) CoreWord {
-            return .{ .raw = self._bits };
+            return .{ .raw = self.bits };
         }
 
         inline fn slotTag(comptime field_idx: usize) CoreTag {
@@ -531,23 +578,23 @@ fn NanBox64Value(comptime Spec: type) type {
 
         inline fn equalityBits(self: Self) u64 {
             return if (comptime layout.float_idx != null)
-                (if (self._bits == nan_box64.NEGATIVE_ZERO) 0 else self._bits)
+                (if (self.bits == nan_box64.NEGATIVE_ZERO) 0 else self.bits)
             else
-                self._bits;
+                self.bits;
         }
 
         /// Construct a value from any `Spec` variant, canonicalizing any `f64` NaN to `CANONICAL_NAN`.
         pub inline fn init(spec: Spec) Self {
             switch (spec) {
                 inline else => |payload_val, tag_val| {
-                    const idx = comptime fieldIndex(tag_val);
+                    const idx = comptime specFieldIndex(Spec, tag_val);
                     if (comptime layout.float_idx) |f_idx| {
                         if (idx == f_idx) {
-                            return .{ ._bits = CoreWord.fromF64(payload_val).raw };
+                            return .{ .bits = CoreWord.fromF64(payload_val).raw };
                         }
                     }
                     const FT = union_info.field_types[idx];
-                    return .{ ._bits = CoreWord.fromU48(slotTag(idx), encodePayload(FT, payload_val)).raw };
+                    return .{ .bits = CoreWord.fromU48(slotTag(idx), encodePayload(FT, payload_val)).raw };
                 },
             }
         }
@@ -558,7 +605,7 @@ fn NanBox64Value(comptime Spec: type) type {
             if (w.isF64()) {
                 if (comptime layout.float_idx == null) return null;
                 if (nan_box64.isNanBits(raw) and raw != nan_box64.CANONICAL_NAN) return null;
-                return .{ ._bits = raw };
+                return .{ .bits = raw };
             }
             const raw_slot: u3 = @truncate(raw >> 48);
             if (raw_slot >= layout.non_float_count) return null;
@@ -568,7 +615,7 @@ fn NanBox64Value(comptime Spec: type) type {
                     const f_idx = layout.field_by_slot[slot].?;
                     const FT = union_info.field_types[f_idx];
                     if (!validatePayloadBits(FT, p)) return null;
-                    return .{ ._bits = raw };
+                    return .{ .bits = raw };
                 }
             }
             unreachable;
@@ -576,17 +623,17 @@ fn NanBox64Value(comptime Spec: type) type {
 
         /// Return the 64-bit transport word for FFI or serialization. Only declared when `encoding == .nan_box64`.
         pub inline fn toBits(self: Self) u64 {
-            return self._bits;
+            return self.bits;
         }
 
         /// Return true if `self` holds a valid representation under `Spec`.
         pub fn validate(self: Self) bool {
-            return fromBits(self._bits) != null;
+            return fromBits(self.bits) != null;
         }
 
         /// Return true if `self` holds variant `t`.
         pub inline fn is(self: Self, comptime t: SpecTag) bool {
-            const idx = comptime fieldIndex(t);
+            const idx = comptime specFieldIndex(Spec, t);
             if (comptime layout.float_idx) |f_idx| {
                 if (idx == f_idx) {
                     return self.core().isF64();
@@ -645,7 +692,7 @@ fn NanBox64Value(comptime Spec: type) type {
 
         /// Return the active variant tag of a valid `Value`. Panics in `Debug`/`ReleaseSafe` and traps in `ReleaseFast`/`ReleaseSmall` if internal storage holds invalid prefix/unboxed bits; use `validate()` or `tryView()` on untrusted data.
         pub inline fn tag(self: Self) SpecTag {
-            const upper: u16 = @truncate(self._bits >> 48);
+            const upper: u16 = @truncate(self.bits >> 48);
             if (comptime layout.float_idx) |f_idx| {
                 if (upper < (nan_box64.TAG_BASE >> 48)) {
                     return comptime @field(SpecTag, union_info.field_names[f_idx]);
@@ -665,12 +712,12 @@ fn NanBox64Value(comptime Spec: type) type {
         }
 
         /// Extract the validated payload for variant `t`, or `null` if `self` holds another variant or invalid bits.
-        pub inline fn as(self: Self, comptime t: SpecTag) ?union_info.field_types[fieldIndex(t)] {
+        pub inline fn as(self: Self, comptime t: SpecTag) ?union_info.field_types[specFieldIndex(Spec, t)] {
             if (!self.is(t)) return null;
-            const idx = comptime fieldIndex(t);
+            const idx = comptime specFieldIndex(Spec, t);
             if (comptime layout.float_idx) |f_idx| {
                 if (idx == f_idx) {
-                    if (nan_box64.isNanBits(self._bits) and self._bits != nan_box64.CANONICAL_NAN) return null;
+                    if (nan_box64.isNanBits(self.bits) and self.bits != nan_box64.CANONICAL_NAN) return null;
                     return self.core().asF64();
                 }
             }
@@ -684,12 +731,12 @@ fn NanBox64Value(comptime Spec: type) type {
         pub inline fn tryView(self: Self) ?Spec {
             if (self.core().isF64()) {
                 if (comptime layout.float_idx) |f_idx| {
-                    if (nan_box64.isNanBits(self._bits) and self._bits != nan_box64.CANONICAL_NAN) return null;
+                    if (nan_box64.isNanBits(self.bits) and self.bits != nan_box64.CANONICAL_NAN) return null;
                     return @unionInit(Spec, union_info.field_names[f_idx], self.core().asF64());
                 }
                 return null;
             }
-            const raw_slot: u3 = @truncate(self._bits >> 48);
+            const raw_slot: u3 = @truncate(self.bits >> 48);
             if (raw_slot >= layout.non_float_count) return null;
             const p = self.core().asU48();
             inline for (0..layout.non_float_count) |slot| {
@@ -707,14 +754,14 @@ fn NanBox64Value(comptime Spec: type) type {
         /// Decode `self` into `Spec` for exhaustive switching. Assumes `self` holds valid representation; use `tryView()` for untrusted inputs.
         pub inline fn view(self: Self) Spec {
             std.debug.assert(self.validate());
-            const upper: u16 = @truncate(self._bits >> 48);
+            const upper: u16 = @truncate(self.bits >> 48);
             if (comptime layout.float_idx) |f_idx| {
                 if (upper < (nan_box64.TAG_BASE >> 48)) {
-                    return @unionInit(Spec, union_info.field_names[f_idx], @bitCast(self._bits));
+                    return @unionInit(Spec, union_info.field_names[f_idx], @bitCast(self.bits));
                 }
             }
             const raw_slot: u3 = @truncate(upper);
-            const p: u48 = @truncate(self._bits);
+            const p: u48 = @truncate(self.bits);
             const N = layout.non_float_count;
             if (comptime N == 0) unreachable;
             if (comptime N == 1) {
@@ -735,15 +782,15 @@ fn NanBox64Value(comptime Spec: type) type {
 
         /// Exact representation equality (`+0.0 != -0.0`, canonical `NaN == NaN`). Only declared when `encoding == .nan_box64`.
         pub inline fn bitEql(a: Self, b: Self) bool {
-            return a._bits == b._bits;
+            return a.bits == b.bits;
         }
 
         /// Container value equality using SameValueZero for floats (`+0.0 == -0.0`, `NaN == NaN`) and exact match for distinct variants.
         pub inline fn eql(a: Self, b: Self) bool {
             if (comptime layout.float_idx != null) {
-                return a._bits == b._bits or (a._bits | b._bits) == nan_box64.NEGATIVE_ZERO;
+                return a.bits == b.bits or (a.bits | b.bits) == nan_box64.NEGATIVE_ZERO;
             }
-            return a._bits == b._bits;
+            return a.bits == b.bits;
         }
 
         /// Endian-independent two-round Wyhash-style mix within `nan_box64` that matches `eql()`.
@@ -809,18 +856,7 @@ fn isNonCanonicalFloatNan(comptime F: type, val: F) bool {
     const bits = @typeInfo(F).float.bits;
     const U = @Int(.unsigned, bits);
     const raw: U = @bitCast(val);
-    const exp_bits: u16 = switch (bits) {
-        16 => 5,
-        32 => 8,
-        64 => 11,
-        128 => 15,
-        else => unreachable,
-    };
-    const mant_bits = bits - 1 - exp_bits;
-    const exp_mask: U = ((@as(U, 1) << exp_bits) - 1) << mant_bits;
-    const quiet_bit: U = @as(U, 1) << (mant_bits - 1);
-    const canonical = exp_mask | quiet_bit;
-    return (raw << 1) > (exp_mask << 1) and raw != canonical;
+    return raw != canonicalFloatBits(F, raw);
 }
 
 fn normalizedFloatEqualityBits(comptime F: type, val: F) @Int(.unsigned, @typeInfo(F).float.bits) {
@@ -848,11 +884,7 @@ fn directFloatEqualityBits(comptime F: type, val: F) @Int(.unsigned, @typeInfo(F
 fn canonicalizeFloat(comptime F: type, val: F) F {
     const bits = @typeInfo(F).float.bits;
     const U = @Int(.unsigned, bits);
-    if (comptime (bits == 16 or bits == 128)) {
-        return @bitCast(canonicalFloatBits(F, @as(U, @bitCast(val))));
-    }
-    @setFloatMode(.strict);
-    return if (val != val) @bitCast(comptime canonicalFloatBits(F, ~@as(U, 0))) else val;
+    return @bitCast(canonicalFloatBits(F, @as(U, @bitCast(val))));
 }
 
 fn taggedPayloadEql(comptime T: type, a: T, b: T) bool {
@@ -1104,8 +1136,8 @@ fn TaggedUnionValue(comptime Spec: type) type {
         break :blk .{ .count = f_count, .idx = f_idx, .bits = f_bits };
     };
     const FlatStorage = extern struct {
-        _payload: u64,
-        _tag: u64,
+        payload: u64,
+        tag: u64,
     };
     const use_flat_storage = all_one_shot_scalars and float_scan.count <= 1 and
         @sizeOf(FlatStorage) <= @sizeOf(Spec) and @alignOf(FlatStorage) <= @alignOf(Spec);
@@ -1123,7 +1155,7 @@ fn TaggedUnionValue(comptime Spec: type) type {
         break :blk res;
     };
 
-    const FlatMixin = if (use_flat_storage) struct {
+    return if (use_flat_storage) struct {
         const Self = @This();
 
         /// Active representation backend for this instantiated type.
@@ -1132,26 +1164,10 @@ fn TaggedUnionValue(comptime Spec: type) type {
         pub const View = Spec;
 
         /// `std.HashMap` context wiring SameValueZero `eql()` and `hash()`.
-        pub const HashContext = struct {
-            pub fn hash(_: @This(), key: Self) u64 {
-                return key.hash();
-            }
+        pub const HashContext = ValueHashContext(Self);
 
-            pub fn eql(_: @This(), a: Self, b: Self) bool {
-                return a.eql(b);
-            }
-        };
-
-        /// Internal opaque flat storage; use `init()`, `view()`, `as()`, and `tag()` rather than accessing `_flat` directly.
-        _flat: FlatStorage,
-
-        fn fieldIndex(comptime t: SpecTag) usize {
-            @setEvalBranchQuota(field_count * 64 + 4096);
-            inline for (union_info.field_names, 0..) |name, idx| {
-                if (@field(SpecTag, name) == t) return idx;
-            }
-            unreachable;
-        }
+        /// Internal opaque flat storage; use `init()`, `view()`, `as()`, and `tag()` rather than accessing `flat` directly.
+        flat: FlatStorage,
 
         inline fn indexToTag(idx: u64) SpecTag {
             if (comptime flat_tags_identity) {
@@ -1164,23 +1180,23 @@ fn TaggedUnionValue(comptime Spec: type) type {
         pub inline fn init(spec: Spec) Self {
             switch (spec) {
                 inline else => |payload_val, tag_val| {
-                    const idx = comptime fieldIndex(tag_val);
+                    const idx = comptime specFieldIndex(Spec, tag_val);
                     const FT = @TypeOf(payload_val);
                     const raw_p: u64 = if (comptime @typeInfo(FT) == .float)
                         @as(@Int(.unsigned, @typeInfo(FT).float.bits), @bitCast(canonicalizeFloat(FT, payload_val)))
                     else
                         scalarToHashU64(FT, payload_val);
-                    return .{ ._flat = .{ ._payload = raw_p, ._tag = idx } };
+                    return .{ .flat = .{ .payload = raw_p, .tag = idx } };
                 },
             }
         }
 
         /// Validate tag range, payload padding/enum/pointer constraints, and canonical float NaNs.
         pub fn validate(self: Self) bool {
-            if (self._flat._tag >= field_count) return false;
+            if (self.flat.tag >= field_count) return false;
             inline for (0..field_count) |idx| {
-                if (self._flat._tag == idx) {
-                    return validateFlatPayload(union_info.field_types[idx], self._flat._payload);
+                if (self.flat.tag == idx) {
+                    return validateFlatPayload(union_info.field_types[idx], self.flat.payload);
                 }
             }
             unreachable;
@@ -1188,22 +1204,24 @@ fn TaggedUnionValue(comptime Spec: type) type {
 
         /// Return `true` when `self` holds variant `t`.
         pub inline fn is(self: Self, comptime t: SpecTag) bool {
-            return self._flat._tag == comptime fieldIndex(t);
+            return self.flat.tag == comptime specFieldIndex(Spec, t);
         }
 
-        /// Return the active variant tag (asserted valid in `Debug`/`ReleaseSafe`).
+        /// Return the active variant tag. Panics in `Debug`/`ReleaseSafe` and traps in `ReleaseFast`/`ReleaseSmall` if internal storage holds an invalid tag.
         pub inline fn tag(self: Self) SpecTag {
-            std.debug.assert(self._flat._tag < field_count);
-            return indexToTag(self._flat._tag);
+            if (self.flat.tag >= field_count) {
+                coldInvalidTag("hyper_value.Value.tag: invalid tag");
+            }
+            return indexToTag(self.flat.tag);
         }
 
         /// Extract the validated payload for variant `t`, or `null` if `self` holds another variant or fails payload validation.
-        pub inline fn as(self: Self, comptime t: SpecTag) ?union_info.field_types[fieldIndex(t)] {
-            const idx = comptime fieldIndex(t);
-            if (self._flat._tag != idx) return null;
+        pub inline fn as(self: Self, comptime t: SpecTag) ?union_info.field_types[specFieldIndex(Spec, t)] {
+            const idx = comptime specFieldIndex(Spec, t);
+            if (self.flat.tag != idx) return null;
             const FT = union_info.field_types[idx];
-            if (!validateFlatPayload(FT, self._flat._payload)) return null;
-            return decodeFlatPayload(FT, self._flat._payload);
+            if (!validateFlatPayload(FT, self.flat.payload)) return null;
+            return decodeFlatPayload(FT, self.flat.payload);
         }
 
         /// Safely decode `self` into `Spec`, returning `null` if tag or payload invariants fail.
@@ -1213,11 +1231,11 @@ fn TaggedUnionValue(comptime Spec: type) type {
         }
 
         inline fn decodeViewUnchecked(self: Self) Spec {
-            const p = self._flat._payload;
+            const p = self.flat.payload;
             if (comptime field_count == 1) {
                 return @unionInit(Spec, union_info.field_names[0], decodeFlatPayload(union_info.field_types[0], p));
             }
-            const raw_tag = self._flat._tag;
+            const raw_tag = self.flat.tag;
             if (raw_tag >= field_count) unreachable;
             const TagIdx = std.math.IntFittingRange(0, field_count - 1);
             return switch (@as(TagIdx, @intCast(raw_tag))) {
@@ -1234,10 +1252,10 @@ fn TaggedUnionValue(comptime Spec: type) type {
 
         /// Branch-free SameValueZero equality (`+0.0 == -0.0`, `NaN == NaN`, distinct variants always `false`).
         pub inline fn eql(a: Self, b: Self) bool {
-            const ap = a._flat._payload;
-            const bp = b._flat._payload;
-            const at = a._flat._tag;
-            const bt = b._flat._tag;
+            const ap = a.flat.payload;
+            const bp = b.flat.payload;
+            const at = a.flat.tag;
+            const bt = b.flat.tag;
             const same = (ap ^ bp) | (at ^ bt);
             if (comptime float_scan.idx) |f_idx| {
                 const neg: u64 = @as(u64, 1) << @intCast(float_scan.bits - 1);
@@ -1250,14 +1268,14 @@ fn TaggedUnionValue(comptime Spec: type) type {
         /// Endian-independent two-round Wyhash-style mix within `.tagged_union` that matches `eql()`.
         pub inline fn hash(self: Self) u64 {
             const payload = if (comptime float_scan.idx) |f_idx| blk: {
-                const neg_z = @as(u64, @intFromBool(self._flat._tag == f_idx)) << @intCast(float_scan.bits - 1);
-                break :blk if (self._flat._payload == neg_z) 0 else self._flat._payload;
-            } else self._flat._payload;
+                const neg_z = @as(u64, @intFromBool(self.flat.tag == f_idx)) << @intCast(float_scan.bits - 1);
+                break :blk if (self.flat.payload == neg_z) 0 else self.flat.payload;
+            } else self.flat.payload;
             const h1 = wyhashMixWords(
                 payload ^ 0xa076_1d64_78bd_642f,
-                (self._flat._tag << 1) ^ 0xe703_7ed1_a0b4_28db,
+                (self.flat.tag << 1) ^ 0xe703_7ed1_a0b4_28db,
             );
-            return wyhashMixWords(h1 ^ self._flat._tag ^ 0x8ebc_6af0_9c88_c6e3, 0x5899_65cc_7537_4cc3);
+            return wyhashMixWords(h1 ^ self.flat.tag ^ 0x8ebc_6af0_9c88_c6e3, 0x5899_65cc_7537_4cc3);
         }
     } else struct {
         const Self = @This();
@@ -1268,26 +1286,10 @@ fn TaggedUnionValue(comptime Spec: type) type {
         pub const View = Spec;
 
         /// `std.HashMap` context wiring SameValueZero `eql()` and `hash()`.
-        pub const HashContext = struct {
-            pub fn hash(_: @This(), key: Self) u64 {
-                return key.hash();
-            }
+        pub const HashContext = ValueHashContext(Self);
 
-            pub fn eql(_: @This(), a: Self, b: Self) bool {
-                return a.eql(b);
-            }
-        };
-
-        /// Internal opaque storage; use `init()`, `view()`, `as()`, and `tag()` rather than accessing `_union` directly.
-        _union: Spec,
-
-        fn fieldIndex(comptime t: SpecTag) usize {
-            @setEvalBranchQuota(field_count * 64 + 4096);
-            inline for (union_info.field_names, 0..) |name, idx| {
-                if (@field(SpecTag, name) == t) return idx;
-            }
-            unreachable;
-        }
+        /// Internal opaque storage; use `init()`, `view()`, `as()`, and `tag()` rather than accessing `value` directly.
+        value: Spec,
 
         /// Construct a value from any `Spec` variant, canonicalizing direct float NaN payloads.
         pub inline fn init(spec: Spec) Self {
@@ -1295,16 +1297,16 @@ fn TaggedUnionValue(comptime Spec: type) type {
                 inline else => |payload_val, tag_val| {
                     const FT = @TypeOf(payload_val);
                     if (comptime @typeInfo(FT) == .float) {
-                        return .{ ._union = @unionInit(Spec, @tagName(tag_val), canonicalizeFloat(FT, payload_val)) };
+                        return .{ .value = @unionInit(Spec, @tagName(tag_val), canonicalizeFloat(FT, payload_val)) };
                     }
-                    return .{ ._union = spec };
+                    return .{ .value = spec };
                 },
             }
         }
 
         /// Validate whether a constructed native value satisfies representation invariants (direct float NaNs are canonical).
         pub fn validate(self: Self) bool {
-            switch (self._union) {
+            switch (self.value) {
                 inline else => |payload_val| {
                     const FT = @TypeOf(payload_val);
                     if (comptime @typeInfo(FT) == .float) {
@@ -1317,18 +1319,18 @@ fn TaggedUnionValue(comptime Spec: type) type {
 
         /// Return true if `self` holds variant `t`.
         pub inline fn is(self: Self, comptime t: SpecTag) bool {
-            return std.meta.activeTag(self._union) == t;
+            return std.meta.activeTag(self.value) == t;
         }
 
         /// Return the active variant tag of `self`.
         pub inline fn tag(self: Self) SpecTag {
-            return std.meta.activeTag(self._union);
+            return std.meta.activeTag(self.value);
         }
 
         /// Extract the validated payload for variant `t`, or `null` if `self` holds another variant or a non-canonical direct float NaN.
-        pub inline fn as(self: Self, comptime t: SpecTag) ?union_info.field_types[fieldIndex(t)] {
+        pub inline fn as(self: Self, comptime t: SpecTag) ?union_info.field_types[specFieldIndex(Spec, t)] {
             if (!self.is(t)) return null;
-            const val = @field(self._union, @tagName(t));
+            const val = @field(self.value, @tagName(t));
             const FT = @TypeOf(val);
             if (comptime @typeInfo(FT) == .float) {
                 if (isNonCanonicalFloatNan(FT, val)) return null;
@@ -1339,46 +1341,46 @@ fn TaggedUnionValue(comptime Spec: type) type {
         /// Decode `self` into `Spec`, returning `null` if a direct float variant holds a non-canonical NaN.
         pub inline fn tryView(self: Self) ?Spec {
             if (!self.validate()) return null;
-            return self._union;
+            return self.value;
         }
 
         /// Decode `self` into `Spec` for exhaustive switching. Assumes a validly typed `Spec` whose direct float NaNs are canonical (`init()` guarantees this); not a raw-byte deserialization boundary.
         pub inline fn view(self: Self) Spec {
             std.debug.assert(self.validate());
-            return self._union;
+            return self.value;
         }
 
         /// Container value equality using SameValueZero for floats (`+0.0 == -0.0`, `NaN == NaN`) and recursive structural match for aggregates.
         /// Assumes direct scalar float variants hold canonical NaNs (guaranteed by `init()` and checked by `validate()`).
         pub inline fn eql(a: Self, b: Self) bool {
-            const ta = std.meta.activeTag(a._union);
-            const tb = std.meta.activeTag(b._union);
+            const ta = std.meta.activeTag(a.value);
+            const tb = std.meta.activeTag(b.value);
             if (ta != tb) return false;
-            switch (a._union) {
+            switch (a.value) {
                 inline else => |va, t| {
                     const FT = @TypeOf(va);
                     if (comptime @typeInfo(FT) == .float) {
                         const bits = @typeInfo(FT).float.bits;
                         const U = @Int(.unsigned, bits);
                         const ra: U = @bitCast(va);
-                        const rb: U = @bitCast(@field(b._union, @tagName(t)));
+                        const rb: U = @bitCast(@field(b.value, @tagName(t)));
                         const neg_zero: U = @as(U, 1) << (bits - 1);
                         return ra == rb or (ra | rb) == neg_zero;
                     }
-                    return taggedPayloadEql(FT, va, @field(b._union, @tagName(t)));
+                    return taggedPayloadEql(FT, va, @field(b.value, @tagName(t)));
                 },
             }
         }
 
         /// Endian-independent Wyhash within `.tagged_union` that matches `eql()`.
         pub inline fn hash(self: Self) u64 {
-            const t = std.meta.activeTag(self._union);
+            const t = std.meta.activeTag(self.value);
             if (comptime all_one_shot_scalars) {
                 var words: [2]u64 = .{
                     std.mem.nativeToLittle(u64, scalarToHashU64(@TypeOf(t), t)),
                     0,
                 };
-                switch (self._union) {
+                switch (self.value) {
                     inline else => |val| {
                         const FT = @TypeOf(val);
                         if (FT != void) {
@@ -1388,7 +1390,7 @@ fn TaggedUnionValue(comptime Spec: type) type {
                 }
                 return std.hash.Wyhash.hash(0, std.mem.asBytes(&words));
             }
-            switch (self._union) {
+            switch (self.value) {
                 inline else => |val| {
                     const FT = @TypeOf(val);
                     if (comptime isOneShotHashScalar(FT) and @bitSizeOf(@TypeOf(t)) <= 64) {
@@ -1406,8 +1408,6 @@ fn TaggedUnionValue(comptime Spec: type) type {
             }
         }
     };
-
-    return FlatMixin;
 }
 
 /// High-level semantic value container over a `union(enum)` specification with an explicit compile-time `Encoding`.

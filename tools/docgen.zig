@@ -61,7 +61,7 @@ const value_common_api_docs = [_]DocRow{
     .{ .name = "HashContext", .signature = "struct", .summary = "`std.HashMap` context using `eql()` and `hash()` (needed for NaN and `-0.0` keys)" },
     .{ .name = "init", .signature = "fn (spec: Spec) Self", .summary = "Wrap a `Spec` value, normalizing direct float NaNs" },
     .{ .name = "is", .signature = "fn (self: Self, comptime t: Tag) bool", .summary = "True when `self` holds variant `t`" },
-    .{ .name = "tag", .signature = "fn (self: Self) Tag", .summary = "Active tag (`.nan_box64` panics in `Debug`/`ReleaseSafe` and traps in `ReleaseFast`/`ReleaseSmall` on invalid bits; `.tagged_union` asserts in `Debug`/`ReleaseSafe`)" },
+    .{ .name = "tag", .signature = "fn (self: Self) Tag", .summary = "Active tag (`.nan_box64` and flat `.tagged_union` panic in `Debug`/`ReleaseSafe` and trap in `ReleaseFast`/`ReleaseSmall` on invalid storage)" },
     .{ .name = "as", .signature = "fn (self: Self, comptime t: Tag) ?Payload", .summary = "Payload for variant `t`, or `null` if the tag differs or validation fails" },
     .{ .name = "validate", .signature = "fn (self: Self) bool", .summary = "Checks validity (`.nan_box64`: full raw bits; flat `.tagged_union`: tag, padding/enum/pointer, NaNs; aggregate `.tagged_union`: direct float NaNs on an already-typed `Spec`, not raw bytes)" },
     .{ .name = "tryView", .signature = "fn (self: Self) ?Spec", .summary = "Returns `Spec`, or `null` if `validate()` fails (use `fromBits()` for raw bytes)" },
@@ -79,25 +79,24 @@ const value_nan_box64_only_docs = [_]DocRow{
 const word_api_docs = [_]DocRow{
     .{ .name = "Tag", .signature = "type", .summary = "Caller-supplied 3-bit exhaustive `TagType` enum" },
     .{ .name = "has_empty_sentinel", .signature = "bool", .summary = "`true` when `WordOptions.positive_zero != null`" },
-    .{ .name = "positive_zero_bits", .signature = "u64", .summary = "Encoded 64-bit word used for `+0.0` (or `0` when disabled)" },
-    .{ .name = "Kind", .signature = "union(enum)", .summary = "Classification union: `.empty`, `.f64: f64`, `.tagged: Tag`, `.invalid`" },
+    .{ .name = "positive_zero_bits", .signature = "?u64", .summary = "Encoded 64-bit word used for `+0.0`, or `null` when `positive_zero` is disabled" },
+    .{ .name = "Kind", .signature = "union(enum)", .summary = "Classification union: `.f64: f64`, `.tagged: Tag`, `.invalid` (plus `.empty` when `positive_zero != null`)" },
     .{ .name = "prefix", .signature = "fn (comptime t: Tag) u64", .summary = "Upper 16-bit prefix (`0xFFF8..0xFFFF` shifted into `[63:48]`) for tag `t`" },
     .{ .name = "fromU48", .signature = "fn (comptime t: Tag, value: u48) Self", .summary = "Box a 48-bit unsigned payload under tag `t`" },
     .{ .name = "fromU32", .signature = "fn (comptime t: Tag, value: u32) Self", .summary = "Box a 32-bit unsigned payload with upper 16 payload bits zeroed" },
     .{ .name = "fromI32", .signature = "fn (comptime t: Tag, value: i32) Self", .summary = "Box a signed `i32` payload (zero-extended into 48 bits)" },
-    .{ .name = "fromF64", .signature = "fn (f: f64) Self", .summary = "Encode an `f64`, canonicalizing NaNs (strict `f != f`; raises `FE_INVALID` on `sNaN`) and optionally redirecting `+0.0`" },
+    .{ .name = "fromPayload", .signature = "fn (comptime t: Tag, comptime T: type, value: T) Self", .summary = "Box a typed payload (`void`, `bool`, `<=48b` int/enum/packed struct) under tag `t`" },
+    .{ .name = "fromF64", .signature = "fn (f: f64) Self", .summary = "Encode an `f64`, canonicalizing NaNs via integer bit inspection (never touches `FE_INVALID`) and optionally redirecting `+0.0`" },
     .{ .name = "isF64", .signature = "fn (self: Self) bool", .summary = "`true` when `self` holds an unboxed `f64`" },
     .{ .name = "asF64", .signature = "fn (self: Self) f64", .summary = "Decode as `f64`, canonicalizing any non-canonical NaN bits" },
-    .{ .name = "is", .signature = "fn (self: Self, comptime t: Tag) bool", .summary = "`true` when bits `63..48` match `prefix(t)`" },
+    .{ .name = "is", .signature = "fn (self: Self, comptime t: Tag) bool", .summary = "`true` when bits `63..48` match `prefix(t)` (does not validate payload bits)" },
     .{ .name = "tag", .signature = "fn (self: Self) ?Tag", .summary = "Decode active tag, or `null` for `f64`, empty, or unassigned prefix" },
-    .{ .name = "classify", .signature = "fn (self: Self) Kind", .summary = "Losslessly classify bits into `.empty`, `.f64`, `.tagged`, or `.invalid`" },
+    .{ .name = "classify", .signature = "fn (self: Self) Kind", .summary = "Losslessly classify bits into `.f64`, `.tagged`, `.invalid` (and `.empty` when configured)" },
     .{ .name = "asU48", .signature = "fn (self: Self) u48", .summary = "Extract raw low 48 payload bits without checking the tag" },
-    .{ .name = "asU32", .signature = "fn (self: Self) u32", .summary = "Extract low 32 payload bits without checking the tag" },
-    .{ .name = "asI32", .signature = "fn (self: Self) i32", .summary = "Decode low 32 payload bits as `i32` without checking the tag" },
-    .{ .name = "isValid", .signature = "fn (self: Self) bool", .summary = "`true` when non-empty (if configured) and either an `f64` or declared tag" },
+    .{ .name = "asPayload", .signature = "fn (self: Self, comptime t: Tag, comptime T: type) ?T", .summary = "Return decoded `T` when tag is `t` and all payload bits are valid for `T`; otherwise `null`" },
     .{ .name = "empty", .signature = "fn () Self", .summary = "Return the `raw == 0` empty sentinel (requires `positive_zero != null`)" },
     .{ .name = "isEmpty", .signature = "fn (self: Self) bool", .summary = "Check `raw == 0` (requires `positive_zero != null`)" },
-    .{ .name = "isPresent", .signature = "fn (self: Self) bool", .summary = "Check `raw != 0` without verifying tag assignment (requires `positive_zero != null`)" },
+    .{ .name = "isPresent", .signature = "fn (self: Self) bool", .summary = "Check `raw != 0` without checking tag or payload bits (requires `positive_zero != null`)" },
 };
 
 fn comptimeVerifyDecls(comptime Container: type, comptime rows: []const DocRow, comptime container_label: []const u8) void {
@@ -477,6 +476,7 @@ fn generateReadme(gpa: std.mem.Allocator, io: std.Io) ![]u8 {
     };
 
     var current = try gpa.dupe(u8, template);
+    errdefer gpa.free(current);
     for (replacements) |rep| {
         if (std.mem.indexOf(u8, current, rep.key) == null) {
             std.debug.print("docgen error: missing placeholder {s} in docs/README.template.md\n", .{rep.key});

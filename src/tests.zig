@@ -89,7 +89,7 @@ test "default Word preserves +0.0 as double and distinguishes 0 int vs 0.0 float
 
     try std.testing.expectEqual(@as(u64, 0), pos_zero.raw);
     try std.testing.expect(pos_zero.isF64());
-    try std.testing.expect(pos_zero.isValid());
+    try std.testing.expect(pos_zero.classify() == .f64);
     try std.testing.expect(pos_zero.tag() == null);
     try std.testing.expect(!pos_zero.is(.int32));
     try std.testing.expectEqual(@as(f64, 0.0), pos_zero.asF64());
@@ -102,7 +102,7 @@ test "default Word preserves +0.0 as double and distinguishes 0 int vs 0.0 float
     try std.testing.expect(!int_zero.isF64());
     try std.testing.expect(int_zero.is(.int32));
     try std.testing.expectEqual(LuaTag.int32, int_zero.tag().?);
-    try std.testing.expectEqual(@as(i32, 0), int_zero.asI32());
+    try std.testing.expectEqual(@as(?i32, 0), int_zero.asPayload(.int32, i32));
 }
 
 test "double encoding handles infinities, subnormals, and sNaN canonicalization" {
@@ -154,23 +154,31 @@ test "sparse enum tags, u32/u48/i32 payloads, and classify decode cleanly" {
 
     try std.testing.expectEqual(LuaTag.object, obj_val.tag().?);
     try std.testing.expectEqual(@as(u48, 0xABCD_1234_5678), obj_val.asU48());
-    try std.testing.expectEqual(@as(u32, 0xDEAD_BEEF), u32_val.asU32());
+    try std.testing.expectEqual(@as(?u32, 0xDEAD_BEEF), u32_val.asPayload(.handle, u32));
     try std.testing.expectEqual(@as(u48, 0xDEAD_BEEF), u32_val.asU48());
 
-    try std.testing.expectEqual(std.math.minInt(i32), int_min.asI32());
-    try std.testing.expectEqual(std.math.maxInt(i32), int_max.asI32());
+    try std.testing.expectEqual(std.math.minInt(i32), int_min.asPayload(.int32, i32).?);
+    try std.testing.expectEqual(std.math.maxInt(i32), int_max.asPayload(.int32, i32).?);
+
+    // Dirty upper 16 payload bits fail checked decode even though prefix matches.
+    const dirty_i32 = LuaWord{ .raw = LuaWord.prefix(.int32) | 0xDEAD_0000_0005 };
+    try std.testing.expect(dirty_i32.is(.int32));
+    try std.testing.expect(dirty_i32.asPayload(.int32, i32) == null);
+    try std.testing.expectEqual(@as(i32, 5), LuaWord.fromPayload(.int32, i32, 5).asPayload(.int32, i32).?);
+
+    const bool_ok = LuaWord.fromPayload(.boolean, bool, true);
+    try std.testing.expectEqual(@as(?bool, true), bool_ok.asPayload(.boolean, bool));
+    try std.testing.expect((LuaWord{ .raw = LuaWord.prefix(.boolean) | 2 }).asPayload(.boolean, bool) == null);
 
     try std.testing.expect(!unassigned.isF64());
-    try std.testing.expect(!unassigned.isValid());
     try std.testing.expect(unassigned.tag() == null);
     try std.testing.expectEqual(LuaWord.Kind.invalid, unassigned.classify());
 }
 
-test "sentinel mode reserves raw 0 as empty, normalizes +0.0, and checks validity" {
+test "sentinel mode reserves raw 0 as empty, normalizes +0.0, and checks classify" {
     const e = SentinelWord.empty();
     try std.testing.expect(e.isEmpty());
     try std.testing.expect(!e.isPresent());
-    try std.testing.expect(!e.isValid());
     try std.testing.expect(!e.isF64());
     try std.testing.expect(e.tag() == null);
     try std.testing.expectEqual(SentinelWord.Kind.empty, e.classify());
@@ -178,22 +186,21 @@ test "sentinel mode reserves raw 0 as empty, normalizes +0.0, and checks validit
 
     const pz = SentinelWord.fromF64(0.0);
     try std.testing.expect(pz.isPresent());
-    try std.testing.expect(pz.isValid());
+    try std.testing.expect(pz.classify() == .tagged);
     try std.testing.expect(!pz.isEmpty());
     try std.testing.expect(!pz.isF64());
     try std.testing.expect(pz.is(.int32));
-    try std.testing.expectEqual(@as(i32, 0), pz.asI32());
+    try std.testing.expectEqual(@as(?i32, 0), pz.asPayload(.int32, i32));
     try std.testing.expect(std.math.isNan(pz.asF64()));
 
     const nz = SentinelWord.fromF64(-0.0);
     try std.testing.expect(nz.isPresent());
-    try std.testing.expect(nz.isValid());
+    try std.testing.expect(nz.classify() == .f64);
     try std.testing.expect(nz.isF64());
     try std.testing.expect(std.math.isNegativeZero(nz.asF64()));
 
     const unassigned = SentinelWord{ .raw = 0xFFFF_0000_0000_0001 };
     try std.testing.expect(unassigned.isPresent());
-    try std.testing.expect(!unassigned.isValid());
     try std.testing.expectEqual(SentinelWord.Kind.invalid, unassigned.classify());
 }
 
@@ -207,36 +214,39 @@ test "auto-sized enum (u2) works as TagType" {
     try std.testing.expectEqual(@as(u48, 99), v.asU48());
 }
 
-test "Word 8-tag sentinel C ABI golden bit patterns" {
-    const JsTag = enum(u3) {
+test "Word sparse sentinel C ABI golden bit patterns" {
+    const AbiTag = enum(u3) {
         int32 = 0,
         boolean = 1,
         special = 2,
         handle = 3,
         heap_obj = 4,
-        reserved = 5,
+        // Slot 5 (0xFFFD) intentionally omitted so classify() rejects it.
         sso_0_5 = 6,
         sso_6 = 7,
     };
-    const JsWord = hyper_value.Word(JsTag, .{
+    const AbiWord = hyper_value.Word(AbiTag, .{
         .positive_zero = .{ .tag = .int32, .payload = 0 },
     });
 
-    try std.testing.expectEqual(@as(u64, 0xFFF8_0000_0000_0000), JsWord.prefix(.int32));
-    try std.testing.expectEqual(@as(u64, 0xFFF9_0000_0000_0000), JsWord.prefix(.boolean));
-    try std.testing.expectEqual(@as(u64, 0xFFFA_0000_0000_0000), JsWord.prefix(.special));
-    try std.testing.expectEqual(@as(u64, 0xFFFB_0000_0000_0000), JsWord.prefix(.handle));
-    try std.testing.expectEqual(@as(u64, 0xFFFC_0000_0000_0000), JsWord.prefix(.heap_obj));
-    try std.testing.expectEqual(@as(u64, 0xFFFD_0000_0000_0000), JsWord.prefix(.reserved));
-    try std.testing.expectEqual(@as(u64, 0xFFFE_0000_0000_0000), JsWord.prefix(.sso_0_5));
-    try std.testing.expectEqual(@as(u64, 0xFFFF_0000_0000_0000), JsWord.prefix(.sso_6));
+    try std.testing.expectEqual(@as(u64, 0xFFF8_0000_0000_0000), AbiWord.prefix(.int32));
+    try std.testing.expectEqual(@as(u64, 0xFFF9_0000_0000_0000), AbiWord.prefix(.boolean));
+    try std.testing.expectEqual(@as(u64, 0xFFFA_0000_0000_0000), AbiWord.prefix(.special));
+    try std.testing.expectEqual(@as(u64, 0xFFFB_0000_0000_0000), AbiWord.prefix(.handle));
+    try std.testing.expectEqual(@as(u64, 0xFFFC_0000_0000_0000), AbiWord.prefix(.heap_obj));
+    try std.testing.expectEqual(AbiWord.Kind.invalid, (AbiWord{ .raw = 0xFFFD_0000_0000_0000 }).classify());
+    try std.testing.expectEqual(@as(u64, 0xFFFE_0000_0000_0000), AbiWord.prefix(.sso_0_5));
+    try std.testing.expectEqual(@as(u64, 0xFFFF_0000_0000_0000), AbiWord.prefix(.sso_6));
 
-    try std.testing.expectEqual(@as(u64, 0), JsWord.empty().raw);
-    try std.testing.expectEqual(@as(u64, 0xFFF8_0000_0000_0000), JsWord.fromF64(0.0).raw);
-    try std.testing.expectEqual(nb.NEGATIVE_ZERO, JsWord.fromF64(-0.0).raw);
-    try std.testing.expectEqual(@as(u64, 0xFFFA_0000_0000_0001), JsWord.fromU48(.special, 1).raw);
-    try std.testing.expectEqual(@as(u64, 0xFFF8_0000_7FFF_FFFF), JsWord.fromI32(.int32, std.math.maxInt(i32)).raw);
-    try std.testing.expectEqual(@as(u64, 0xFFF8_0000_8000_0000), JsWord.fromI32(.int32, std.math.minInt(i32)).raw);
+    const Special = enum(u1) { a = 0, b = 1 };
+    try std.testing.expectEqual(@as(u64, 0), AbiWord.empty().raw);
+    try std.testing.expectEqual(@as(u64, 0xFFF8_0000_0000_0000), AbiWord.fromF64(0.0).raw);
+    try std.testing.expectEqual(nb.NEGATIVE_ZERO, AbiWord.fromF64(-0.0).raw);
+    try std.testing.expectEqual(@as(u64, 0xFFFA_0000_0000_0001), AbiWord.fromPayload(.special, Special, .b).raw);
+    try std.testing.expectEqual(@as(?Special, .b), (AbiWord{ .raw = 0xFFFA_0000_0000_0001 }).asPayload(.special, Special));
+    try std.testing.expect((AbiWord{ .raw = 0xFFFA_0000_0000_0002 }).asPayload(.special, Special) == null);
+    try std.testing.expectEqual(@as(u64, 0xFFF8_0000_7FFF_FFFF), AbiWord.fromI32(.int32, std.math.maxInt(i32)).raw);
+    try std.testing.expectEqual(@as(u64, 0xFFF8_0000_8000_0000), AbiWord.fromI32(.int32, std.math.minInt(i32)).raw);
 }
 
 fn checkSchemaRoundtripFor(comptime enc: hyper_value.Encoding) !void {
@@ -388,18 +398,18 @@ test "Schema Value fromBits and tryView reject corrupt tags, enums, bools, and d
     try std.testing.expect(DirtySpec.fromBits(0x7FF0_0000_0000_0001) == null);
 
     // Corrupt instance bypassed via raw field still returns null on tryView/as/validate.
-    const corrupt = DirtySpec{ ._bits = kind_bits | 0xF };
+    const corrupt = DirtySpec{ .bits = kind_bits | 0xF };
     try std.testing.expect(!corrupt.validate());
     try std.testing.expect(corrupt.tryView() == null);
     try std.testing.expect(corrupt.as(.kind) == null);
 
     // Non-canonical NaN bits must also fail tryView/as(.float)/validate.
-    const corrupt_snan = DirtySpec{ ._bits = 0x7FF0_0000_0000_0001 };
+    const corrupt_snan = DirtySpec{ .bits = 0x7FF0_0000_0000_0001 };
     try std.testing.expect(!corrupt_snan.validate());
     try std.testing.expect(corrupt_snan.tryView() == null);
     try std.testing.expect(corrupt_snan.as(.float) == null);
 
-    const corrupt_neg_nan = DirtySpec{ ._bits = 0xFFF0_0000_0000_0001 };
+    const corrupt_neg_nan = DirtySpec{ .bits = 0xFFF0_0000_0000_0001 };
     try std.testing.expect(!corrupt_neg_nan.validate());
     try std.testing.expect(corrupt_neg_nan.tryView() == null);
     try std.testing.expect(corrupt_neg_nan.as(.float) == null);
@@ -528,7 +538,7 @@ test "exhaustive 16-bit prefix scan across boundary 48-bit payloads" {
 
             if (prefix < 0xFFF8) {
                 try std.testing.expect(fw.isF64());
-                try std.testing.expect(fw.isValid());
+                try std.testing.expect(fw.classify() == .f64);
                 try std.testing.expect(fw.tag() == null);
                 try std.testing.expect(sw.isF64());
                 try std.testing.expect(sw.tag() == null);
@@ -544,18 +554,18 @@ test "exhaustive 16-bit prefix scan across boundary 48-bit payloads" {
                 if (raw == 0) {
                     try std.testing.expect(cw.isEmpty());
                     try std.testing.expect(!cw.isPresent());
-                    try std.testing.expect(!cw.isValid());
+                    try std.testing.expect(cw.classify() == .empty);
                     try std.testing.expect(!cw.isF64());
                 } else {
                     try std.testing.expect(cw.isPresent());
-                    try std.testing.expect(cw.isValid());
+                    try std.testing.expect(cw.classify() == .f64);
                     try std.testing.expect(!cw.isEmpty());
                     try std.testing.expect(cw.isF64());
                 }
             } else {
                 const expected_slot: u3 = @intCast(prefix - 0xFFF8);
                 try std.testing.expect(!fw.isF64());
-                try std.testing.expect(fw.isValid());
+                try std.testing.expect(fw.classify() == .tagged);
                 try std.testing.expectEqual(@as(AllTags, @fromBackingInt(expected_slot)), fw.tag().?);
                 try std.testing.expectEqual(low, fw.asU48());
                 try std.testing.expectEqual(nb.CANONICAL_NAN, @as(u64, @bitCast(fw.asF64())));
@@ -570,7 +580,7 @@ test "exhaustive 16-bit prefix scan across boundary 48-bit payloads" {
                     else => null,
                 };
                 try std.testing.expectEqual(expected_sparse, sw.tag());
-                try std.testing.expectEqual(expected_sparse != null, sw.isValid());
+                try std.testing.expectEqual(expected_sparse != null, sw.classify() == .tagged);
 
                 try std.testing.expect(!cw.isF64());
                 try std.testing.expect(cw.isPresent());

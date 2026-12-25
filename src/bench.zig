@@ -160,7 +160,7 @@ fn runWordI32(io: std.Io, iters: u64) BenchSummary {
         var raw: i32 = @truncate(@as(i64, @intCast(i)));
         std.mem.doNotOptimizeAway(&raw);
         const w = BenchWord.fromI32(.int32, raw);
-        if (w.is(.int32)) acc +%= w.asI32();
+        if (w.asPayload(.int32, i32)) |v| acc +%= v;
     }
     const elapsed = elapsedNs(io, start);
     std.mem.doNotOptimizeAway(acc);
@@ -501,7 +501,7 @@ pub fn main(init: std.process.Init) !void {
     var fp_buf: [32]u8 = undefined;
     const word_fp = formatFootprint(&fp_buf, @sizeOf(BenchWord), 0);
 
-    printRow("Word: fromI32 + is + asI32", word_fp, tight_iters, runWordI32(io, tight_iters).elapsed_ns);
+    printRow("Word: fromI32 + asPayload(i32)", word_fp, tight_iters, runWordI32(io, tight_iters).elapsed_ns);
     printRow("Word: fromF64 + asF64", word_fp, tight_iters, runWordF64(io, tight_iters).elapsed_ns);
     printRow("Word: fromU48 + tag + asU48", word_fp, tight_iters, runWordU48(io, tight_iters).elapsed_ns);
 

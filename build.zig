@@ -73,13 +73,18 @@ pub fn build(b: *std.Build) void {
     const run_fuzz = b.addRunArtifact(fuzz_tests);
     b.step("fuzz", "Run fuzz tests (pass --fuzz=N for coverage-guided fuzzing)").dependOn(&run_fuzz.step);
 
+    const bench_hyper_value = b.createModule(.{
+        .root_source_file = b.path("src/root.zig"),
+        .target = target,
+        .optimize = .ReleaseFast,
+    });
     const bench_exe = b.addExecutable(.{
         .name = "hyper_value_bench",
         .root_module = b.createModule(.{
             .root_source_file = b.path("src/bench.zig"),
             .target = target,
             .optimize = .ReleaseFast,
-            .imports = &.{.{ .name = "hyper_value", .module = hyper_value }},
+            .imports = &.{.{ .name = "hyper_value", .module = bench_hyper_value }},
         }),
     });
     const bench_tests = b.addTest(.{
@@ -105,21 +110,20 @@ pub fn build(b: *std.Build) void {
         .name = "hyper_value_core",
         .root_module = core_mod,
     });
-    const core_freestanding = b.addExecutable(.{
-        .name = "hyper_value_core_link",
-        .root_module = b.createModule(.{
-            .root_source_file = b.path("src/check_core.zig"),
-            .target = target,
-            .optimize = optimize,
-            .imports = &.{.{ .name = "hyper_value", .module = hyper_value }},
-        }),
-    });
-    core_freestanding.entry = .disabled;
-    core_freestanding.rdynamic = true;
-
     const check_core_step = b.step("check-core", "Compile and link freestanding check_core for the selected target");
     check_core_step.dependOn(&core_obj.step);
     if (target.result.os.tag == .freestanding) {
+        const core_freestanding = b.addExecutable(.{
+            .name = "hyper_value_core_link",
+            .root_module = b.createModule(.{
+                .root_source_file = b.path("src/check_core.zig"),
+                .target = target,
+                .optimize = optimize,
+                .imports = &.{.{ .name = "hyper_value", .module = hyper_value }},
+            }),
+        });
+        core_freestanding.entry = .disabled;
+        core_freestanding.rdynamic = true;
         check_core_step.dependOn(&core_freestanding.step);
     }
 
@@ -233,7 +237,4 @@ pub fn build(b: *std.Build) void {
         .check = true,
     });
     test_fmt_step.dependOn(&test_fmt.step);
-
-    const check_fmt_step = b.step("check-fmt", "Alias for test-fmt");
-    check_fmt_step.dependOn(&test_fmt.step);
 }

@@ -1,6 +1,6 @@
 .{
     .name = .hyper_value,
-    .version = "0.2.0",
+    .version = "0.3.0",
     .fingerprint = 0xbe1ed1c03778515a,
     .minimum_zig_version = "0.17.0",
     .dependencies = .{},

@@ -52,7 +52,11 @@ jobs:
               ;;
           esac
 
-          archive="${RUNNER_TEMP}/zig-0.17.0.archive"
+          if [[ "$RUNNER_OS" == "Windows" ]]; then
+            archive="${RUNNER_TEMP}/zig-0.17.0.zip"
+          else
+            archive="${RUNNER_TEMP}/zig-0.17.0.tar.xz"
+          fi
           curl -fsSL "$url" -o "$archive"
           if command -v sha256sum >/dev/null 2>&1; then
             got="$(sha256sum < "$archive" | awk '{print $1}')"
@@ -68,7 +72,9 @@ jobs:
           rm -rf "$dest"
           mkdir -p "$dest"
           if [[ "$RUNNER_OS" == "Windows" ]]; then
-            unzip -q "$archive" -d "$dest"
+            archive_win="$(cygpath -w "$archive")"
+            dest_win="$(cygpath -w "$dest")"
+            powershell.exe -NoProfile -Command "Expand-Archive -LiteralPath '$archive_win' -DestinationPath '$dest_win' -Force"
           else
             tar -xJf "$archive" -C "$dest"
           fi
@@ -176,9 +182,13 @@ jobs:
       - name: Install QEMU user-mode emulators
         run: |
           sudo apt-get update
-          sudo apt-get install -y qemu-user-static
+          sudo apt-get install -y qemu-user
 
       - name: Build static test binary and execute under QEMU
         run: |
           zig build build-tests -Dtarget="${{ matrix.target }}" -Dencoding="${{ matrix.encoding }}" -Doptimize="${{ matrix.optimize }}"
-          ${{ matrix.qemu }} ./zig-out/bin/test
+          qemu_bin="${{ matrix.qemu }}"
+          if ! command -v "$qemu_bin" >/dev/null 2>&1; then
+            qemu_bin="${qemu_bin%-static}"
+          fi
+          "$qemu_bin" ./zig-out/bin/test

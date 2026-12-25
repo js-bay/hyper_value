@@ -601,8 +601,24 @@ fn NanBox64Value(comptime Spec: type) type {
 
         /// Validate untrusted raw 64-bit representation and return `null` on unassigned tags, non-canonical boxed NaNs, unboxed bits in a float-less schema, or invalid enum/bool/padding bits.
         pub fn fromBits(raw: u64) ?Self {
-            const candidate = Self{ .bits = raw };
-            return if (candidate.tryView() != null) candidate else null;
+            const w = CoreWord{ .raw = raw };
+            if (w.isF64()) {
+                if (comptime layout.float_idx == null) return null;
+                if (nan_box64.isNanBits(raw) and raw != nan_box64.CANONICAL_NAN) return null;
+                return .{ .bits = raw };
+            }
+            const raw_slot: u3 = @truncate(raw >> 48);
+            if (raw_slot >= layout.non_float_count) return null;
+            const p = w.asU48();
+            inline for (0..layout.non_float_count) |slot| {
+                if (raw_slot == slot) {
+                    const f_idx = layout.field_by_slot[slot].?;
+                    const FT = union_info.field_types[f_idx];
+                    if (!validatePayloadBits(FT, p)) return null;
+                    return .{ .bits = raw };
+                }
+            }
+            unreachable;
         }
 
         /// Return the 64-bit transport word for FFI or serialization. Only declared when `encoding == .nan_box64`.
@@ -612,7 +628,7 @@ fn NanBox64Value(comptime Spec: type) type {
 
         /// Return true if `self` holds a valid representation under `Spec`.
         pub fn validate(self: Self) bool {
-            return self.tryView() != null;
+            return fromBits(self.bits) != null;
         }
 
         /// Return true if `self` holds variant `t`.

@@ -67,6 +67,8 @@ pub fn build(b: *std.Build) void {
             },
         }),
         .filters = &.{"fuzz "},
+        // Zig's self-hosted x86_64 Debug backend emits zero sanitizer-coverage PCs (pcs_len == 0) under --fuzz.
+        .use_llvm = true,
     });
     const run_fuzz = b.addRunArtifact(fuzz_tests);
     b.step("fuzz", "Run fuzz tests (pass --fuzz=N for coverage-guided fuzzing)").dependOn(&run_fuzz.step);
